@@ -5,6 +5,7 @@ Aplicação web para controle de reembolsos, com interface HTML/CSS/JavaScript, 
 ## O que está incluído
 
 - Acesso por CPF/login, cadastro de colaboradores e perfil administrativo.
+- **Gerenciamento de usuários:** busca por nome/login/e-mail, edição de nome, e-mail e telefone, identificação de campos inconsistentes, situação ativa/inativa/bloqueada e trilha de auditoria administrativa. Login e CPF permanecem inalterados para preservar vínculos com o histórico; senhas não são exibidas nem alteradas por essa tela.
 - Solicitações com descrição, categoria, centro de custo, valor, data e comprovante PDF/JPG/PNG.
 - Fluxo de aprovação, notificações, edição de solicitações elegíveis e exportação CSV.
 - **WhatsApp:** em cada detalhe existe uma mensagem preparada que pode ser revisada; o botão abre a conversa (para administradores, o número cadastrado do colaborador quando disponível). O envio continua manual, feito pela pessoa no WhatsApp.
@@ -32,7 +33,7 @@ python tests/smoke_test.py
 
 ## Deploy e dados
 
-Antes de publicar, configure uma chave de sessão persistente e um volume persistente para o banco e comprovantes. Faça backup e teste a restauração. **Este pacote é uma atualização do código-fonte, não publica automaticamente a versão no Railway nem migra os dados do sistema atual.** Teste primeiro em homologação e confira o repositório, as variáveis privadas e as permissões antes de substituir o serviço em produção.
+A inicialização adiciona automaticamente `account_status` aos bancos antigos, mantendo os usuários existentes como ativos, e cria a tabela de auditoria administrativa. Faça backup e teste a restauração antes do deploy. **Este pacote é uma atualização do código-fonte: não publica automaticamente no Railway, não inclui o banco de produção e não confirma nem corrige o cadastro de uma pessoa específica.** Teste em homologação e confira repositório, variáveis privadas, volume persistente e permissões antes de substituir o serviço em produção.
 
 ## Principais arquivos
 

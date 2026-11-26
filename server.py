@@ -47,16 +47,22 @@ def init_db():
     with db() as c:
         c.execute('PRAGMA journal_mode=WAL')
         c.executescript('''
-        CREATE TABLE IF NOT EXISTS users(username TEXT PRIMARY KEY,password_hash TEXT NOT NULL,email TEXT NOT NULL DEFAULT '',role TEXT NOT NULL DEFAULT 'usuario',full_name TEXT NOT NULL,cpf TEXT NOT NULL UNIQUE,phone TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS users(username TEXT PRIMARY KEY,password_hash TEXT NOT NULL,email TEXT NOT NULL DEFAULT '',role TEXT NOT NULL DEFAULT 'usuario',full_name TEXT NOT NULL,cpf TEXT NOT NULL UNIQUE,phone TEXT NOT NULL DEFAULT '',account_status TEXT NOT NULL DEFAULT 'ACTIVE',created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS reimbursements(id INTEGER PRIMARY KEY AUTOINCREMENT,owner TEXT NOT NULL,description TEXT NOT NULL,category TEXT NOT NULL,cost_center TEXT NOT NULL,amount_cents INTEGER NOT NULL,status TEXT NOT NULL,date TEXT NOT NULL,receipt_name TEXT NOT NULL DEFAULT '',receipt_path TEXT NOT NULL DEFAULT '',denial_reason TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL,updated_at TEXT NOT NULL,source_key TEXT UNIQUE,FOREIGN KEY(owner) REFERENCES users(username));
         CREATE TABLE IF NOT EXISTS notifications(id INTEGER PRIMARY KEY AUTOINCREMENT,username TEXT NOT NULL,message TEXT NOT NULL,is_read INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,FOREIGN KEY(username) REFERENCES users(username));
         CREATE TABLE IF NOT EXISTS audit_log(id INTEGER PRIMARY KEY AUTOINCREMENT,actor TEXT NOT NULL,action TEXT NOT NULL,created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS admin_user_audit(id INTEGER PRIMARY KEY AUTOINCREMENT,actor TEXT NOT NULL,target_username TEXT NOT NULL,changed_fields TEXT NOT NULL,created_at TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS idx_admin_user_audit_target ON admin_user_audit(target_username,id DESC);
         CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY,username TEXT NOT NULL,expires_at INTEGER NOT NULL,FOREIGN KEY(username) REFERENCES users(username) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS import_batches(id INTEGER PRIMARY KEY AUTOINCREMENT,fingerprint TEXT NOT NULL UNIQUE,filename TEXT NOT NULL,imported_by TEXT NOT NULL,imported_at TEXT NOT NULL,row_count INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_reimbursements_owner ON reimbursements(owner,id DESC);
         CREATE INDEX IF NOT EXISTS idx_reimbursements_status ON reimbursements(status);
         CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(username,is_read,id DESC);
         ''')
+        # Migração compatível: usuários existentes ficam ativos sem tocar em dados cadastrais.
+        user_columns={r['name'] for r in c.execute('PRAGMA table_info(users)').fetchall()}
+        if 'account_status' not in user_columns:
+            c.execute("ALTER TABLE users ADD COLUMN account_status TEXT NOT NULL DEFAULT 'ACTIVE'")
         # One-time admin bootstrap. Never seed built-in credentials or import live data implicitly.
         pw=os.environ.get('ADMIN_BOOTSTRAP_PASSWORD','')
         if pw and not c.execute("SELECT 1 FROM users WHERE role='admin' LIMIT 1").fetchone():
@@ -174,7 +180,7 @@ class App(BaseHTTPRequestHandler):
         if not m:return None
         token=m.group(1).split('.',1)[0]
         with db() as c:
-            row=c.execute('SELECT u.* FROM sessions s JOIN users u ON u.username=s.username WHERE s.token_hash=? AND s.expires_at>?',(hashlib.sha256(token.encode()).hexdigest(),int(time.time()))).fetchone()
+            row=c.execute("SELECT u.* FROM sessions s JOIN users u ON u.username=s.username WHERE s.token_hash=? AND s.expires_at>? AND u.account_status='ACTIVE'",(hashlib.sha256(token.encode()).hexdigest(),int(time.time()))).fetchone()
             return row
     def require(self,admin=False):
         u=self.session()
@@ -188,6 +194,10 @@ class App(BaseHTTPRequestHandler):
     def do_GET(self):
         p=urlparse(self.path).path
         if p=='/api/health': return self.send_json(200,{'ok':True,'service':'duarte-repay'})
+        if p=='/api/admin/users':
+            u=self.require(admin=True)
+            if not u:return
+            return self.admin_users(parse_qs(urlparse(self.path).query))
         if p.startswith('/api/'):
             u=self.require()
             if not u:return
@@ -220,6 +230,10 @@ class App(BaseHTTPRequestHandler):
         if p=='/api/login': return self.login(data)
         if p=='/api/register': return self.register(data)
         if p=='/api/recover': return self.recover(data)
+        if p=='/api/admin/users/update':
+            u=self.require(admin=True)
+            if not u:return
+            return self.update_admin_user(u,data)
         if p.startswith('/api/'):
             u=self.require()
             if not u:return
@@ -242,6 +256,7 @@ class App(BaseHTTPRequestHandler):
         with db() as c:
             u=c.execute('SELECT * FROM users WHERE username=? OR cpf=?',(login,clean_cpf(login))).fetchone()
             if not u or not verify_password(password,u['password_hash']): return self.fail(401,'CPF/login ou senha inválidos.')
+            if u['account_status']!='ACTIVE': return self.fail(403,'Conta indisponível. Procure um administrador autorizado.')
             token=secrets.token_urlsafe(32); exp=int(time.time())+SESSION_DAYS*86400
             c.execute('INSERT INTO sessions(token_hash,username,expires_at) VALUES(?,?,?)',(hashlib.sha256(token.encode()).hexdigest(),u['username'],exp)); log(c,u['username'],'LOGIN')
         return self.send_json(200,{'user':public_user(u)},{'Set-Cookie':self.set_cookie(token,exp)['Set-Cookie']})
@@ -257,10 +272,59 @@ class App(BaseHTTPRequestHandler):
         cpf=clean_cpf(d.get('cpf')); email=str(d.get('email','')).strip().lower(); phone=clean_cpf(d.get('phone')); pw=str(d.get('password',''))
         if not cpf or not email or not phone or len(pw)<10:return self.fail(400,'Preencha CPF, e-mail, telefone e senha nova (mínimo 10 caracteres).')
         with db() as c:
-            u=c.execute('SELECT username FROM users WHERE cpf=? AND lower(email)=? AND phone=?',(cpf,email,phone)).fetchone()
+            u=c.execute("SELECT username FROM users WHERE cpf=? AND lower(email)=? AND phone=? AND account_status='ACTIVE'",(cpf,email,phone)).fetchone()
             if not u:return self.fail(403,'Os dados não conferem. Use o suporte para recuperar o acesso.')
             c.execute('UPDATE users SET password_hash=? WHERE username=?',(hash_password(pw),u['username'])); c.execute('DELETE FROM sessions WHERE username=?',(u['username'],)); log(c,u['username'],'REDEFINIU SENHA')
         return self.send_json(200,{'ok':True,'message':'Senha atualizada. Entre novamente.'})
+    def admin_users(self,q):
+        search=str(q.get('q',[''])[0]).strip()[:120]
+        sql='SELECT username,full_name,email,phone,role,account_status FROM users'
+        args=[]
+        if search:
+            sql+=' WHERE lower(username) LIKE lower(?) OR lower(full_name) LIKE lower(?) OR lower(email) LIKE lower(?)'
+            term='%'+search+'%';args.extend([term,term,term])
+        sql+=' ORDER BY lower(full_name),username LIMIT 500'
+        with db() as c:
+            rows=c.execute(sql,args).fetchall()
+            items=[]
+            for r in rows:
+                phone=clean_cpf(r['phone'])
+                issues=[]
+                if r['account_status'] not in ('ACTIVE','INACTIVE','BLOCKED'):issues.append('invalid_status')
+                if not r['full_name'].strip():issues.append('missing_name')
+                if not r['email'].strip():issues.append('missing_email')
+                elif not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+',r['email'].strip()):issues.append('invalid_email')
+                if not phone:issues.append('missing_phone')
+                elif len(phone) not in (10,11,12,13,14,15):issues.append('invalid_phone')
+                audit=c.execute('SELECT actor,changed_fields,created_at FROM admin_user_audit WHERE target_username=? ORDER BY id DESC LIMIT 1',(r['username'],)).fetchone()
+                items.append({'username':r['username'],'name':r['full_name'],'email':r['email'],'phone':r['phone'],'role':r['role'],'status':r['account_status'],'issues':issues,'lastAdminChange':dict(audit) if audit else None})
+        return self.send_json(200,{'items':items})
+    def update_admin_user(self,u,d):
+        username=str(d.get('username','')).strip()[:80]
+        name=str(d.get('name','')).strip()[:160]
+        email=str(d.get('email','')).strip().lower()[:254]
+        phone=clean_cpf(d.get('phone'))
+        status=str(d.get('status','')).strip().upper()
+        if not username or not name:return self.fail(400,'Informe o login e o nome completo.')
+        if email and not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+',email):return self.fail(400,'Informe um e-mail válido ou deixe o campo vazio.')
+        if phone and len(phone) not in (10,11,12,13,14,15):return self.fail(400,'Telefone inválido. Use DDD + número ou formato internacional.')
+        if status not in ('ACTIVE','INACTIVE','BLOCKED'):return self.fail(400,'Situação de conta inválida.')
+        with db() as c:
+            current=c.execute('SELECT username,full_name,email,phone,role,account_status FROM users WHERE username=?',(username,)).fetchone()
+            if not current:return self.fail(404,'Usuário não encontrado.')
+            if current['role']=='admin' and status!='ACTIVE':
+                if current['username']==u['username']:return self.fail(409,'Não é permitido desativar ou bloquear a própria conta administrativa.')
+                others=c.execute("SELECT COUNT(*) FROM users WHERE role='admin' AND account_status='ACTIVE' AND username<>?",(username,)).fetchone()[0]
+                if others<1:return self.fail(409,'Mantenha ao menos um administrador ativo.')
+            changes=[]
+            for key,before,after in [('name',current['full_name'],name),('email',current['email'],email),('phone',current['phone'],phone),('status',current['account_status'],status)]:
+                if before!=after:changes.append(key)
+            if not changes:return self.send_json(200,{'ok':True,'changed':[]})
+            c.execute('UPDATE users SET full_name=?,email=?,phone=?,account_status=? WHERE username=?',(name,email,phone,status,username))
+            c.execute('INSERT INTO admin_user_audit(actor,target_username,changed_fields,created_at) VALUES(?,?,?,?)',(u['username'],username,json.dumps(changes,separators=(',',':')),now()))
+            log(c,u['username'],f'ATUALIZOU USUÁRIO {username}')
+            if status!='ACTIVE':c.execute('DELETE FROM sessions WHERE username=?',(username,))
+        return self.send_json(200,{'ok':True,'changed':changes})
     def summary(self,u):
         with db() as c:
             where='' if u['role']=='admin' else ' WHERE owner=?'; params=() if u['role']=='admin' else (u['username'],)
