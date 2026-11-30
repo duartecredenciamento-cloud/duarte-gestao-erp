@@ -8,6 +8,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 from pathlib import Path
 from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import posixpath
+import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / 'static'
@@ -159,6 +162,86 @@ def read_receipt_amount(filename, content):
         if len(values)==1:return next(iter(values)),'read'
         if len(values)>1:return None,'multiple_values'
         return None,'unreadable'
+
+def parse_import_money(raw):
+    """Converte valores CSV/XLSX em reais para centavos, aceitando formatos pt-BR e internacional."""
+    value=str(raw or '').strip().replace('R$', '').replace(' ', '').replace(chr(160), '').replace('\\u00a0', '')
+    if not value: raise ValueError('valor vazio')
+    if ',' in value and '.' in value:
+        if value.rfind(',') > value.rfind('.'):
+            value=value.replace('.', '').replace(',', '.')
+        else:
+            value=value.replace(',', '')
+    elif ',' in value:
+        value=value.replace(',', '.')
+    amount=Decimal(value)
+    cents=int((amount*100).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
+    if cents<=0: raise ValueError('valor deve ser positivo')
+    return cents
+
+def xlsx_to_csv(blob):
+    """Lê a primeira aba de uma planilha XLSX sem dependências externas."""
+    try:
+        archive=zipfile.ZipFile(io.BytesIO(blob))
+    except (zipfile.BadZipFile, OSError):
+        raise ValueError('Arquivo XLSX inválido.')
+    with archive:
+        infos=archive.infolist()
+        if sum(x.file_size for x in infos)>100*1024*1024:
+            raise ValueError('Planilha descompactada excede 100 MB.')
+        names=set(archive.namelist())
+        if 'xl/workbook.xml' not in names or 'xl/_rels/workbook.xml.rels' not in names:
+            raise ValueError('Planilha XLSX inválida ou sem abas legíveis.')
+        ns={'m':'http://schemas.openxmlformats.org/spreadsheetml/2006/main',
+            'r':'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
+            'rel':'http://schemas.openxmlformats.org/package/2006/relationships'}
+        workbook=ET.fromstring(archive.read('xl/workbook.xml'))
+        sheet=workbook.find('m:sheets/m:sheet',ns)
+        if sheet is None: raise ValueError('A planilha não contém abas.')
+        relation_id=sheet.attrib.get('{'+ns['r']+'}id')
+        rels=ET.fromstring(archive.read('xl/_rels/workbook.xml.rels'))
+        target=next((x.attrib.get('Target','') for x in rels.findall('rel:Relationship',ns) if x.attrib.get('Id')==relation_id), '')
+        sheet_path=posixpath.normpath(target.lstrip('/') if target.startswith('/') else posixpath.join('xl',target))
+        if not sheet_path.startswith('xl/worksheets/') or '..' in sheet_path.split('/') or sheet_path not in names:
+            raise ValueError('A primeira aba da planilha não pôde ser lida.')
+        shared=[]
+        if 'xl/sharedStrings.xml' in names:
+            root=ET.fromstring(archive.read('xl/sharedStrings.xml'))
+            shared=[''.join(t.text or '' for t in item.findall('.//m:t',ns)) for item in root.findall('m:si',ns)]
+        root=ET.fromstring(archive.read(sheet_path))
+        matrix=[]
+        for row in root.findall('.//m:sheetData/m:row',ns):
+            values={}
+            for cell in row.findall('m:c',ns):
+                ref=cell.attrib.get('r','')
+                letters=''.join(ch for ch in ref if ch.isalpha())
+                if not letters: continue
+                col=0
+                for ch in letters.upper(): col=col*26+ord(ch)-64
+                col-=1
+                kind=cell.attrib.get('t',''); value=cell.findtext('m:v',default='',namespaces=ns)
+                if kind=='s':
+                    try: value=shared[int(value)]
+                    except (ValueError,IndexError): raise ValueError('A planilha contém uma referência de texto inválida.')
+                elif kind=='inlineStr':
+                    value=''.join(t.text or '' for t in cell.findall('.//m:t',ns))
+                values[col]=value or ''
+            if values:
+                matrix.append([values.get(i,'') for i in range(max(values)+1)])
+        if not matrix: raise ValueError('A primeira aba da planilha está vazia.')
+        headers=[str(x).strip().lower() for x in matrix[0]]
+        try: date_col=headers.index('data')
+        except ValueError: date_col=-1
+        for row in matrix[1:]:
+            if date_col>=0 and date_col<len(row) and row[date_col]:
+                try:
+                    serial=float(row[date_col])
+                    if serial>0: row[date_col]=(datetime(1899,12,30)+timedelta(days=serial)).date().isoformat()
+                except (ValueError,OverflowError): pass
+        out=io.StringIO(newline='')
+        writer=csv.writer(out,lineterminator='\n')
+        writer.writerows(matrix)
+        return out.getvalue().encode('utf-8')
 
 class App(BaseHTTPRequestHandler):
     server_version='DuarteRepay/1.0'
@@ -423,7 +506,7 @@ class App(BaseHTTPRequestHandler):
         return self.send_json(200,{'ok':True})
     def multipart(self):
         ctype=self.headers.get('Content-Type','')
-        if 'multipart/form-data' not in ctype:raise ValueError('Envie um arquivo CSV ou ZIP.')
+        if 'multipart/form-data' not in ctype:raise ValueError('Envie um arquivo CSV, XLSX ou ZIP.')
         body=self.read_body(); boundary=re.search(r'boundary=(?:"([^"]+)"|([^;]+))',ctype)
         if not boundary:raise ValueError('Formulário inválido.')
         bd=(boundary.group(1) or boundary.group(2)).encode(); parts=body.split(b'--'+bd)
@@ -439,10 +522,10 @@ class App(BaseHTTPRequestHandler):
             try:z=zipfile.ZipFile(io.BytesIO(blob))
             except:raise ValueError('Arquivo ZIP inválido.')
             files=[n for n in z.namelist() if not n.endswith('/') and not n.startswith('__MACOSX/')]
+            if sum(info.file_size for info in z.infolist())>150*1024*1024:raise ValueError('Conteúdo descompactado excede 150 MB.')
             csvs=[n for n in files if n.lower().endswith('.csv')]
             if len(csvs)!=1:raise ValueError('O ZIP deve conter exatamente um CSV do backup.')
             csv_bytes=z.read(csvs[0])
-            if sum(info.file_size for info in z.infolist())>150*1024*1024:raise ValueError('Conteúdo descompactado excede 150 MB.')
             seen_names=set()
             for n in files:
                 if n.lower().endswith(('.jpg','.jpeg','.png','.pdf')) and z.getinfo(n).file_size<=12*1024*1024:
@@ -463,7 +546,8 @@ class App(BaseHTTPRequestHandler):
                     attachments[key]['amountCents']=amount_cents
                     attachments[key]['readStatus']=read_status
         elif filename.lower().endswith('.csv'):csv_bytes=blob
-        else:raise ValueError('Formato aceito: CSV ou ZIP com um CSV e comprovantes opcionais.')
+        elif filename.lower().endswith('.xlsx'):csv_bytes=xlsx_to_csv(blob)
+        else:raise ValueError('Formato aceito: CSV, XLSX ou ZIP com um CSV e comprovantes opcionais.')
         try:text=csv_bytes.decode('utf-8-sig')
         except: text=csv_bytes.decode('cp1252')
         reader=csv.DictReader(io.StringIO(text))
@@ -475,11 +559,12 @@ class App(BaseHTTPRequestHandler):
         for i,r in enumerate(reader,2):
             row={str(k).strip().lower():str(v or '').strip() for k,v in r.items() if k is not None}
             if not any(row.values()):continue
-            try: cents=int(round(float(row.get('valor','').replace(',','.'))*100))
-            except:raise ValueError(f'Valor inválido na linha {i}.')
+            try: cents=parse_import_money(row.get('valor',''))
+            except (ValueError,InvalidOperation):raise ValueError(f'Valor inválido na linha {i}.')
             status=row.get('status','').upper()
             if status not in STATUSES:raise ValueError(f'Status inválido na linha {i}: {status}.')
-            day=row.get('data','')[:10]
+            day=row.get('data','').strip()[:10]
+            if re.fullmatch(r'\d{2}/\d{2}/\d{4}',day): day=datetime.strptime(day,'%d/%m/%Y').date().isoformat()
             if not re.fullmatch(r'\d{4}-\d{2}-\d{2}',day):raise ValueError(f'Data inválida na linha {i}.')
             rows.append({'sourceId':row.get('id',''),'cpf':clean_cpf(row.get('usuario')),'description':row.get('despesa','')[:500],'category':row.get('categoria','')[:120],'costCenter':row.get('c_custo','')[:120],'cents':cents,'status':status,'date':day,'receiptOriginal':row.get('caminho_arquivo',''),'receiptName':safe_name(row.get('caminho_arquivo','')),'line':i})
         if not rows:raise ValueError('O CSV não contém lançamentos.')
